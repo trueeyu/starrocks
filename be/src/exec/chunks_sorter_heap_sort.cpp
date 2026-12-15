@@ -14,6 +14,7 @@
 
 #include "exec/chunks_sorter_heap_sort.h"
 
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <type_traits>
@@ -233,35 +234,43 @@ void ChunksSorterHeapSort::_do_filter_data_for_type(detail::ChunkHolder* chunk_h
         // null compare flag
         int null_compare_flag = _sort_desc.get_column_desc(0).nan_direction();
         int sort_order_flag = _sort_desc.get_column_desc(0).sort_order;
-        // NaN sorts above every number. Decide once whether the heap top is NaN, so each row
-        // takes a branch-free IEEE comparison instead of SorterComparator::compare.
-        [[maybe_unused]] bool top_is_nan = false;
-        if constexpr (std::is_floating_point_v<RunTimeCppType<TYPE>>) {
-            top_is_nan = need_filter_data != need_filter_data;
-        }
-        for (int i = 0; i < row_sz; ++i) {
-            // data is null
-            if (null_data[i] && !top_is_null) {
-                filter_data[i] = null_compare_flag < 0;
-            } else if (null_data[i] && top_is_null) {
-                // filter equal rows
-            } else if (!null_data[i] && top_is_null) {
-                filter_data[i] = null_compare_flag > 0;
-            } else {
-                DCHECK(!null_data[i] && !top_is_null);
-                if constexpr (std::is_floating_point_v<RunTimeCppType<TYPE>>) {
-                    const auto value = order_by_data[i];
-                    if (sort_order_flag > 0) {
-                        filter_data[i] = (value < need_filter_data) | (top_is_nan & (value == value));
-                    } else {
-                        filter_data[i] = (value > need_filter_data) | ((value != value) & !top_is_nan);
-                    }
-                } else if (sort_order_flag > 0) {
-                    filter_data[i] = order_by_data[i] < need_filter_data;
+        // beats_top(value) tells whether a non-null row sorts before the heap top. It is chosen
+        // once, outside the row loop, so the loop has no direction or NaN test of its own.
+        auto filter_rows = [&](auto beats_top) {
+            for (int i = 0; i < row_sz; ++i) {
+                // data is null
+                if (null_data[i] && !top_is_null) {
+                    filter_data[i] = null_compare_flag < 0;
+                } else if (null_data[i] && top_is_null) {
+                    // filter equal rows
+                } else if (!null_data[i] && top_is_null) {
+                    filter_data[i] = null_compare_flag > 0;
                 } else {
-                    filter_data[i] = order_by_data[i] > need_filter_data;
+                    DCHECK(!null_data[i] && !top_is_null);
+                    filter_data[i] = beats_top(order_by_data[i]);
                 }
             }
+        };
+        if constexpr (std::is_floating_point_v<RunTimeCppType<TYPE>>) {
+            // NaN sorts above every number. With the heap top fixed, a row beats it when:
+            //   top is a number:  ASC value < top;  DESC value > top, or value is NaN
+            //   top is NaN:       ASC value is not NaN;  DESC never
+            const auto top = need_filter_data;
+            if (top != top) {
+                if (sort_order_flag > 0) {
+                    filter_rows([](auto value) { return value == value; });
+                } else {
+                    filter_rows([](auto) { return false; });
+                }
+            } else if (sort_order_flag > 0) {
+                filter_rows([top](auto value) { return value < top; });
+            } else {
+                filter_rows([top](auto value) { return (value > top) | (value != value); });
+            }
+        } else if (sort_order_flag > 0) {
+            filter_rows([&](const auto& value) { return value < need_filter_data; });
+        } else {
+            filter_rows([&](const auto& value) { return value > need_filter_data; });
         }
 
     } else {
@@ -287,20 +296,29 @@ void ChunksSorterHeapSort::_do_filter_data_for_type(detail::ChunkHolder* chunk_h
             }
         } else if constexpr (std::is_floating_point_v<RunTimeCppType<TYPE>>) {
             // NaN sorts above every number. With the heap top fixed, a row beats it when:
-            //   ASC:  value < top, or top is NaN and value is not
-            //   DESC: value > top, or value is NaN and top is not
-            // Both are branch-free IEEE comparisons, so the loops stay vectorizable.
+            //   top is a number:  ASC value < top;  DESC value > top, or value is NaN
+            //   top is NaN:       ASC value is not NaN;  DESC never
+            // Each case is one branch-free IEEE comparison, so the loops stay vectorizable; the
+            // common ASC case is the same loop as for integers.
             const auto& order_by_data = order_by_column->immutable_data();
-            const bool top_is_nan = need_filter_data != need_filter_data;
-            if (sort_order_flag > 0) {
+            const auto top = need_filter_data;
+            if (top != top) {
+                if (sort_order_flag > 0) {
+                    for (int i = 0; i < row_sz; ++i) {
+                        const auto value = order_by_data[i];
+                        filter_data[i] = value == value;
+                    }
+                } else {
+                    memset(filter_data, 0, row_sz);
+                }
+            } else if (sort_order_flag > 0) {
                 for (int i = 0; i < row_sz; ++i) {
-                    const auto value = order_by_data[i];
-                    filter_data[i] = (value < need_filter_data) | (top_is_nan & (value == value));
+                    filter_data[i] = order_by_data[i] < top;
                 }
             } else {
                 for (int i = 0; i < row_sz; ++i) {
                     const auto value = order_by_data[i];
-                    filter_data[i] = (value > need_filter_data) | ((value != value) & !top_is_nan);
+                    filter_data[i] = (value > top) | (value != value);
                 }
             }
         } else {
