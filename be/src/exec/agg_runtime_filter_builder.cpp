@@ -19,7 +19,6 @@
 #include <variant>
 
 #include "column/column_helper.h"
-#include "column/column_sorter_comparator.h"
 #include "column/runtime_type_traits.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_scan_io_fwd.h"
@@ -133,8 +132,16 @@ template <typename T, bool ascending>
 struct AggTopNComparator {
     bool operator()(const T& lhs, const T& rhs) const {
         if constexpr (std::is_floating_point_v<T>) {
-            const int cmp = SorterComparator<T>::compare(lhs, rhs);
-            return ascending ? cmp < 0 : cmp > 0;
+            // NaN sorts above every number. Same order as SorterComparator, without its branches:
+            //   less:    lhs < rhs, or rhs is NaN and lhs is not
+            //   greater: lhs > rhs, or lhs is NaN and rhs is not
+            const bool lhs_is_nan = lhs != lhs;
+            const bool rhs_is_nan = rhs != rhs;
+            if constexpr (ascending) {
+                return (lhs < rhs) | (rhs_is_nan & !lhs_is_nan);
+            } else {
+                return (lhs > rhs) | (lhs_is_nan & !rhs_is_nan);
+            }
         } else if constexpr (ascending) {
             return std::less<T>()(lhs, rhs);
         } else {

@@ -233,6 +233,12 @@ void ChunksSorterHeapSort::_do_filter_data_for_type(detail::ChunkHolder* chunk_h
         // null compare flag
         int null_compare_flag = _sort_desc.get_column_desc(0).nan_direction();
         int sort_order_flag = _sort_desc.get_column_desc(0).sort_order;
+        // NaN sorts above every number. Decide once whether the heap top is NaN, so each row
+        // takes a branch-free IEEE comparison instead of SorterComparator::compare.
+        [[maybe_unused]] bool top_is_nan = false;
+        if constexpr (std::is_floating_point_v<RunTimeCppType<TYPE>>) {
+            top_is_nan = need_filter_data != need_filter_data;
+        }
         for (int i = 0; i < row_sz; ++i) {
             // data is null
             if (null_data[i] && !top_is_null) {
@@ -244,8 +250,12 @@ void ChunksSorterHeapSort::_do_filter_data_for_type(detail::ChunkHolder* chunk_h
             } else {
                 DCHECK(!null_data[i] && !top_is_null);
                 if constexpr (std::is_floating_point_v<RunTimeCppType<TYPE>>) {
-                    const int cmp = SorterComparator<RunTimeCppType<TYPE>>::compare(order_by_data[i], need_filter_data);
-                    filter_data[i] = sort_order_flag > 0 ? cmp < 0 : cmp > 0;
+                    const auto value = order_by_data[i];
+                    if (sort_order_flag > 0) {
+                        filter_data[i] = (value < need_filter_data) | (top_is_nan & (value == value));
+                    } else {
+                        filter_data[i] = (value > need_filter_data) | ((value != value) & !top_is_nan);
+                    }
                 } else if (sort_order_flag > 0) {
                     filter_data[i] = order_by_data[i] < need_filter_data;
                 } else {
@@ -276,10 +286,22 @@ void ChunksSorterHeapSort::_do_filter_data_for_type(detail::ChunkHolder* chunk_h
                 }
             }
         } else if constexpr (std::is_floating_point_v<RunTimeCppType<TYPE>>) {
+            // NaN sorts above every number. With the heap top fixed, a row beats it when:
+            //   ASC:  value < top, or top is NaN and value is not
+            //   DESC: value > top, or value is NaN and top is not
+            // Both are branch-free IEEE comparisons, so the loops stay vectorizable.
             const auto& order_by_data = order_by_column->immutable_data();
-            for (int i = 0; i < row_sz; ++i) {
-                const int cmp = SorterComparator<RunTimeCppType<TYPE>>::compare(order_by_data[i], need_filter_data);
-                filter_data[i] = sort_order_flag > 0 ? cmp < 0 : cmp > 0;
+            const bool top_is_nan = need_filter_data != need_filter_data;
+            if (sort_order_flag > 0) {
+                for (int i = 0; i < row_sz; ++i) {
+                    const auto value = order_by_data[i];
+                    filter_data[i] = (value < need_filter_data) | (top_is_nan & (value == value));
+                }
+            } else {
+                for (int i = 0; i < row_sz; ++i) {
+                    const auto value = order_by_data[i];
+                    filter_data[i] = (value > need_filter_data) | ((value != value) & !top_is_nan);
+                }
             }
         } else {
             const auto& order_by_data = order_by_column->immutable_data();

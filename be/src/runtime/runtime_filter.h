@@ -1230,14 +1230,86 @@ private:
         }
     }
 
+    // Endpoint tests of a SORTER-mode filter, where NaN sorts above every number. With the bounds
+    // fixed for a whole loop, each test reduces to a branch-free IEEE comparison:
+    //   lower bound lo:  GE/GT: (v >= lo) | isnan(v) (NaN is above any number); lo is NaN:
+    //                    ONLY_NAN (closed) passes only NaN, NONE (open) passes nothing
+    //   upper bound hi:  LE/LT: v <= hi (NaN fails, as it should); hi is NaN:
+    //                    ALL (closed) passes everything, NOT_NAN (open) passes all but NaN
+    enum class SorterLower : uint8_t { GE, GT, ONLY_NAN, NONE };
+    enum class SorterUpper : uint8_t { LE, LT, ALL, NOT_NAN };
+
+    template <SorterLower lower, SorterUpper upper>
+    static ALWAYS_INLINE bool _evaluate_sorter_min_max(CppType value, CppType lo, CppType hi) {
+        const bool is_nan = value != value;
+        bool left;
+        if constexpr (lower == SorterLower::GE) {
+            left = (value >= lo) | is_nan;
+        } else if constexpr (lower == SorterLower::GT) {
+            left = (value > lo) | is_nan;
+        } else if constexpr (lower == SorterLower::ONLY_NAN) {
+            left = is_nan;
+        } else {
+            left = false;
+        }
+        bool right;
+        if constexpr (upper == SorterUpper::LE) {
+            right = value <= hi;
+        } else if constexpr (upper == SorterUpper::LT) {
+            right = value < hi;
+        } else if constexpr (upper == SorterUpper::ALL) {
+            right = true;
+        } else {
+            right = !is_nan;
+        }
+        return left & right;
+    }
+
+    // Pick the SORTER endpoint tests from the current bounds and intervals once, outside the loop.
+    template <typename Function>
+    ALWAYS_INLINE decltype(auto) _with_sorter_evaluator(Function&& function) const {
+        const CppType lo = _min;
+        const CppType hi = _max;
+        auto with_upper = [&](auto lower_tag) -> decltype(auto) {
+            auto call = [&](auto upper_tag) -> decltype(auto) {
+                return function([lo, hi](const CppType& value) {
+                    return _evaluate_sorter_min_max<decltype(lower_tag)::value, decltype(upper_tag)::value>(value, lo,
+                                                                                                         hi);
+                });
+            };
+            if (std::isnan(hi)) {
+                if (_right_close_interval) {
+                    return call(std::integral_constant<SorterUpper, SorterUpper::ALL>{});
+                }
+                return call(std::integral_constant<SorterUpper, SorterUpper::NOT_NAN>{});
+            }
+            if (_right_close_interval) {
+                return call(std::integral_constant<SorterUpper, SorterUpper::LE>{});
+            }
+            return call(std::integral_constant<SorterUpper, SorterUpper::LT>{});
+        };
+        if (std::isnan(lo)) {
+            if (_left_close_interval) {
+                return with_upper(std::integral_constant<SorterLower, SorterLower::ONLY_NAN>{});
+            }
+            return with_upper(std::integral_constant<SorterLower, SorterLower::NONE>{});
+        }
+        if (_left_close_interval) {
+            return with_upper(std::integral_constant<SorterLower, SorterLower::GE>{});
+        }
+        return with_upper(std::integral_constant<SorterLower, SorterLower::GT>{});
+    }
+
     // Select comparisons and endpoint tests outside the row loops, including selected and nullable inputs.
     template <typename Function>
     ALWAYS_INLINE decltype(auto) _with_evaluator(Function&& function) const {
         if constexpr (IsSlice<CppType>) {
             return function([](const CppType&) { return true; });
         } else {
-            return _with_comparison([&](auto comparison) {
-                if (_left_close_interval) {
+            return _with_comparison([&](auto comparison) -> decltype(auto) {
+                if constexpr (std::is_same_v<decltype(comparison), SorterComparison>) {
+                    return _with_sorter_evaluator(function);
+                } else if (_left_close_interval) {
                     if (_right_close_interval) {
                         return function(
                                 [&](const CppType& value) { return _evaluate_min_max<true, true>(value, comparison); });
