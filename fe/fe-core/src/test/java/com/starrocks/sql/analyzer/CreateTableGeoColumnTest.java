@@ -570,7 +570,7 @@ class CreateTableGeoColumnTest {
         sql.withTable(CREATE.formatted("geo_reject"));
         sql.withTable("CREATE TABLE pk_alter (id BIGINT NOT NULL, v INT) PRIMARY KEY(id)"
                 + " DISTRIBUTED BY HASH(id) BUCKETS 1" + REPLICATION);
-        rejectAnalysis("ALTER TABLE pk_alter ADD COLUMN g GEOGRAPHY", "require a DUPLICATE KEY table");
+        rejectAnalysis("ALTER TABLE pk_alter ADD COLUMN g GEOGRAPHY", "require a DUPLICATE KEY or AGGREGATE KEY table");
         rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g GEOGRAPHY NULL TO missing_rollup",
                 "not supported in rollups");
         rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g GEOGRAPHY NOT NULL", "must be nullable");
